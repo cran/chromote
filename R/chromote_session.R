@@ -871,9 +871,12 @@ ChromoteSession <- R6Class(
         }
 
         cat_line("<ChromoteSession> (", state, ")")
-        if (self$is_active()) cat_line("  Session ID: ", self$get_session_id())
-        if (private$target_is_active)
+        if (self$is_active()) {
+          cat_line("  Session ID: ", self$get_session_id())
+        }
+        if (private$target_is_active) {
           cat_line("   Target ID: ", self$get_target_id())
+        }
 
         browser <- self$parent$get_browser()
         if (browser$is_local()) {
@@ -894,7 +897,9 @@ ChromoteSession <- R6Class(
     #' @field parent [`Chromote`] object
     parent = NULL,
     #' @field default_timeout Default timeout in seconds for \pkg{chromote} to
-    #' wait for a Chrome DevTools Protocol response.
+    #'   wait for a Chrome DevTools Protocol response. Inherited from the parent
+    #'   `Chromote` object when the session is created; can be set on the
+    #'   session to override it.
     default_timeout = NULL,
     #' @field protocol Dynamic protocol implementation. For expert use only!
     protocol = NULL

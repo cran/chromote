@@ -24,6 +24,26 @@ test_that("with_random_port() tries expected number of ports in range", {
   expect_true(all(tried_ports <= max))
 })
 
+test_that("with_random_port() exhaustion keeps the final attempt's message and parent", {
+  fail_port <- function(port) {
+    rlang::abort(
+      sprintf("Detailed failure for port %d.", port),
+      class = "chromote_error_launch_timeout"
+    )
+  }
+
+  err <- expect_error(
+    with_random_port(fail_port, min = 2000, max = 2009, n = 10),
+    class = "error_no_available_port"
+  )
+
+  expect_true(rlang::cnd_inherits(err, "chromote_error_no_available_port"))
+  # The final attempt's condition is kept as the parent, and its detailed
+  # message replaces the generic top-level text.
+  expect_s3_class(err$parent, "chromote_error_launch_timeout")
+  expect_match(conditionMessage(err), "Detailed failure for port", fixed = TRUE)
+})
+
 test_that("with_random_port() stops trying for `error_stop_port_search` errors", {
   tried_ports <- c()
 
@@ -70,4 +90,71 @@ test_that("with_random_port() startup function can return NULL", {
 
   port <- with_random_port(accept_any_port)
   expect_null(port)
+})
+
+test_that("chromote_error_class() builds the class vector", {
+  expect_equal(
+    chromote_error_class("thing"),
+    c("chromote_error_thing", "chromote_error")
+  )
+  expect_equal(
+    chromote_error_class("thing", legacy = TRUE),
+    c("chromote_error_thing", "error_thing", "chromote_error")
+  )
+  expect_equal(
+    chromote_error_class("child", "parent", legacy = TRUE),
+    c(
+      "chromote_error_child",
+      "error_child",
+      "chromote_error_parent",
+      "error_parent",
+      "chromote_error"
+    )
+  )
+})
+test_that("chromote_timeout() falls back through option tiers", {
+  withr::local_options(
+    chromote.timeout = NULL,
+    chromote.timeout.command = NULL,
+    chromote.timeout.connect = NULL
+  )
+
+  expect_equal(chromote_timeout("command"), 10)
+  expect_equal(chromote_timeout("connect"), 10)
+  expect_equal(chromote_timeout("command", default = 30), 30)
+
+  withr::local_options(chromote.timeout = 25)
+  expect_equal(chromote_timeout("command"), 25)
+  expect_equal(chromote_timeout("connect"), 25)
+
+  withr::local_options(chromote.timeout.command = 42)
+  expect_equal(chromote_timeout("command"), 42)
+  expect_equal(chromote_timeout("connect"), 25)
+
+  withr::local_options(chromote.timeout.connect = Inf)
+  expect_equal(chromote_timeout("connect"), Inf)
+
+  withr::local_options(chromote.timeout.connect = 0.5)
+  expect_equal(chromote_timeout("connect"), 0.5)
+})
+
+test_that("chromote_timeout() validates option values", {
+  withr::local_options(chromote.timeout.command = "fast")
+  expect_snapshot(error = TRUE, {
+    chromote_timeout("command")
+  })
+
+  withr::local_options(chromote.timeout.command = -1)
+  expect_snapshot(error = TRUE, {
+    chromote_timeout("command")
+  })
+
+  # The scoped option is validated even when a valid general option is set
+  withr::local_options(
+    chromote.timeout = 25,
+    chromote.timeout.connect = "fast"
+  )
+  expect_snapshot(error = TRUE, {
+    chromote_timeout("connect")
+  })
 })

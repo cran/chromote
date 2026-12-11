@@ -1,3 +1,51 @@
+# chromote 0.6.0
+
+## New features
+
+* New scoped timeout options `chromote.timeout.command` and `chromote.timeout.connect` override the general `chromote.timeout` option, which is now the fallback for both. `chromote.timeout.command` sets the initial `default_timeout` of a new `Chromote` object (previously hard-coded to 10 seconds), and `chromote.timeout.connect` applies to launching and connecting to Chrome. (#249)
+
+* New `chromote.disable_sandbox` option and `CHROMOTE_DISABLE_SANDBOX` environment variable control whether chromote adds `--no-sandbox` to the default Chrome arguments. Use `"never"` to skip automatic detection and keep Chrome's sandbox enabled, or `"always"` to disable the sandbox without detection. The default, `"auto"`, preserves the detection-based behavior. Boolean aliases are also accepted. (#250)
+
+* CDP protocol errors from `send_command()` and the `ChromoteSession` command methods are now conditions of class `chromote_error_command`, with the message formatted as `message [code]`. The `code` and `data` returned by the browser are available as fields on the condition, and a string `data` is also shown in the error message. (#247)
+
+* Timeouts waiting for a command response, an event, or the browser connection now signal conditions of class `chromote_error_command_timeout`, `chromote_error_event_timeout` and `chromote_error_connect_timeout`, which all inherit from `chromote_error_timeout`. (#247) On the default local launch path, a WebSocket connection timeout is retried on fresh candidate ports and, if every attempt fails, surfaces as an error of class `chromote_error_no_available_port` whose message and parent carry the final attempt's error.
+
+* All errors signaled by chromote now inherit from `chromote_error`, and each has a `chromote_error_<name>` class. The previous classes (`error_no_available_port`, `error_stop_port_search`, `error_browser_relaunch` and `error_chrome_invalid_binary`) are still included for backward compatibility. (#247)
+
+* `chrome_versions_add()` and related functions now support `linux-arm64` (AArch64) systems, following the release of Chrome for Testing builds for Linux ARM64. (thanks @king-of-poppk, #248)
+
+* New `rstudio/chromote/setup-chromote` GitHub Action installs chromote, downloads and caches a specific version of Chrome (or `latest-stable`) and sets `CHROMOTE_CHROME`. See `vignette("github-actions")`.
+
+## Bug fixes
+
+* When launching Chrome, chromote now skips a candidate debugging port that already has a listener on 127.0.0.1 and tries another one, without starting Chrome, up to the existing limit of ten candidate ports. (#231, #256)
+
+* A failed launch attempt no longer leaves a Chrome process behind. If a browser stays alive but never serves a usable IPv4 DevTools endpoint, chromote now terminates it before trying the next port. The same applies when you supply a local `browser=` and initialization fails; remote browsers are never terminated locally. (#231, #256)
+
+* `Chromote$new(multi_session = FALSE)` no longer fails with "Expected string vector of length 1" on current versions of Chrome, whose `/json` target list includes non-page targets. chromote now connects to the first page target. (#258)
+
+* A failed launch attempt now also stops browser processes started by a wrapper launcher that exit on SIGTERM while their child ignores it. (#231, #256)
+
+* When every candidate port fails, the error is still of class `chromote_error_no_available_port`, but it now shows the final attempt's detailed launch error, including the browser log paths, instead of a generic "Cannot find an available port" message. The same error is available as the condition's parent. (#231, #256)
+
+* Chrome's own log wording, such as a bind failure, is no longer used to decide which launch errors are retried. (#231, #256)
+
+* When connecting to a locally launched browser, chromote now verifies that the DevTools endpoint belongs to the Chrome process it just launched, or to a descendant of that process (as when a wrapper launcher such as `xvfb-run` starts the browser), before sending any other command to it. If the endpoint belongs to some other browser, or ownership cannot be established, chromote closes only its own connection, cleans up the process it launched, and retries on a fresh candidate port; it never sends `Browser.close` or any other command to the unrelated endpoint. Detecting a descendant process uses the suggested ps package; without it, only the launched process itself is accepted. (#256)
+
+* Chrome now uses a unique profile directory under R's `tempdir()` unless `--user-data-dir` is supplied. This ensures that R removes these profiles on normal session exit, even if Chrome was forcibly stopped, instead of leaving them in Chrome's headless profile directory. (#239)
+
+* Launching a browser that relaunched itself, e.g. Microsoft Edge on Windows, now stops immediately with a clear error suggesting `--edge-skip-compat-layer-relaunch` for Edge, instead of retrying every port and reporting "Cannot find an available port" (#243).
+
+* Cached Chrome binaries are now validated before use. A cache entry that is empty, missing its executable, not executable on Unix, or blocked by a file where a directory is expected now fails with an error of class `error_chrome_invalid_binary`. The error gives the exact commands to remove and reinstall the binary. Invalid cache entries are not modified or automatically re-downloaded. (#242)
+
+* Freshly downloaded Chrome binaries are extracted to a staging directory and validated before anything is installed. Only the binary's platform directory is published into the cache, so sibling binaries are left untouched. Temporary archives and staging directories are removed on every exit path. (#242)
+
+* Chrome process-creation failures now stop immediately and preserve the original error, instead of being reported as unavailable ports. Existing generic startup retries are unchanged. (#242)
+
+* Chrome is now launched with `--no-sandbox` when running as root or inside any OCI-style container (Docker, Podman, containerd/Kubernetes, LXC, ...), not only Docker. Container detection no longer relies on Docker-specific markers or cgroup v1 membership, which is invisible on modern cgroup v2 hosts, e.g. Posit Connect Cloud. When Chrome fails to launch because it could not start its sandbox, the error now suggests adding `--no-sandbox`. (#250)
+
+* On Linux, `--disable-dev-shm-usage` is now always added, matching Puppeteer and Playwright, instead of only on CI or inside Docker. `/dev/shm` is routinely too small in containers of any runtime, and the cost is only some extra I/O in `/tmp`. (#250)
+
 # chromote 0.5.1
 
 ## New features

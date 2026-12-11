@@ -1,5 +1,6 @@
 
 <!-- README.md is generated from README.Rmd. Please edit that file -->
+
 <!-- Do not run R chunks that print any session information.
      This produces unstable output.
      Instead, copy output from a local execution
@@ -68,6 +69,8 @@ Learn more about using and programming with chromote:
   usage](https://rstudio.github.io/chromote/articles/sync-async.html)
 - [Choosing which Chrome-based browser to
   use](https://rstudio.github.io/chromote/articles/which-chrome.html)
+- [Using chromote on GitHub
+  Actions](https://rstudio.github.io/chromote/articles/github-actions.html)
 
 ## Installation
 

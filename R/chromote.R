@@ -33,33 +33,43 @@ Chromote <- R6Class(
       multi_session = TRUE,
       auto_events = TRUE
     ) {
-      private$browser <- browser
+      self$default_timeout <- chromote_timeout("command")
+
       private$auto_events <- auto_events
       private$multi_session <- multi_session
 
-      private$command_callbacks <- fastmap()
+      if (missing(browser)) {
+        # Default local browser: the launch and the initial connection form one
+        # attempt per candidate port, so a failure anywhere in between cleans
+        # up the process this attempt spawned before the next port is tried.
+        path <- find_chrome()
+        if (is.null(path)) {
+          stop("Invalid path to Chrome")
+        }
+        args <- get_chrome_args()
 
-      # Use a private event loop to drive the websocket
-      private$child_loop <- create_loop(parent = current_loop())
-
-      p <- self$connect(multi_session = multi_session, wait_ = FALSE)
-
-      # Populate methods while the connection is being established.
-      protocol_spec <- jsonlite::fromJSON(
-        self$url("/json/protocol"),
-        simplifyVector = FALSE
-      )
-      self$protocol <- process_protocol(protocol_spec, self$.__enclos_env__)
-      lockBinding("protocol", self)
-      # self$protocol is a list of domains, each of which is a list of
-      # methods. Graft the entries from self$protocol onto self
-      list2env(self$protocol, self)
-
-      private$event_manager <- EventManager$new(self)
-
-      self$wait_for(p)
-
-      private$register_default_event_listeners()
+        with_random_port(function(port) {
+          attempt <- chrome_attempt_new()
+          with_chrome_attempt(attempt, {
+            res <- launch_chrome_impl(path, args, port, attempt)
+            browser <- ChromeLaunched$new(path, res)
+            private$initialize_attempt(browser, attempt)
+          })
+          TRUE
+        })
+      } else {
+        # A supplied browser is a single attempt. It was not launched here, so
+        # there is no process-creation loop, and a remote browser is never
+        # registered for process cleanup.
+        attempt <- chrome_attempt_new()
+        if (browser$is_local()) {
+          chrome_attempt_register_process(attempt, browser$get_process())
+        }
+        with_chrome_attempt(
+          attempt,
+          private$initialize_attempt(browser, attempt)
+        )
+      }
     },
 
     #' @description Re-connect the websocket to the browser. The Chrome browser
@@ -70,20 +80,26 @@ Chromote <- R6Class(
     #'   connection is complete.
     connect = function(multi_session = TRUE, wait_ = TRUE) {
       if (multi_session) {
-        chrome_info <- fromJSON(self$url("/json/version"))
+        ws_url <- fromJSON(self$url("/json/version"))$webSocketDebuggerUrl
       } else {
-        chrome_info <- fromJSON(self$url("/json"))
+        # `/json` lists every target (pages, iframes, service workers, browser
+        # UI, ...); single-session mode talks to one page.
+        ws_url <- page_target_ws_url(fromJSON(self$url("/json")))
       }
 
       with_loop(private$child_loop, {
-        private$ws <- WebSocket$new(
-          chrome_info$webSocketDebuggerUrl,
-          autoConnect = FALSE
-        )
+        private$ws <- WebSocket$new(ws_url, autoConnect = FALSE)
+
+        if (!is.null(private$attempt)) {
+          chrome_attempt_register_ws(private$attempt, private$ws)
+        }
 
         private$ws$onMessage(private$on_message)
 
-        # Allow up to 10 seconds to connect to browser.
+        # Allow some time to connect to the browser; configurable via the
+        # `chromote.timeout.connect` / `chromote.timeout` options.
+
+        connect_timeout <- chromote_timeout("connect")
 
         # TODO: The extra promise_resolve()$then() wrapper is currently
         # necessary because promise_timeout needs to be run _within_ a
@@ -96,14 +112,13 @@ Chromote <- R6Class(
             promise(function(resolve, reject) {
               private$ws$onOpen(resolve)
             }),
-            timeout = getOption("chromote.timeout", 10),
+            timeout = connect_timeout,
             timeout_message = paste0(
               "Chromote: timed out waiting for WebSocket connection to browser. ",
-              "Use `options(chromote.timeout = ",
-              getOption("chromote.timeout", 10),
-              ")` ",
+              "Use `options(chromote.timeout.connect = <larger value>)` ",
               "to increase the timeout."
-            )
+            ),
+            timeout_class = chromote_error_class("connect_timeout", "timeout")
           )
         })
 
@@ -266,12 +281,19 @@ Chromote <- R6Class(
       })
 
       p <- p$catch(function(e) {
-        stop(
-          "code: ",
-          e$code,
-          "\n  message: ",
-          e$message,
-          if (!is.null(e$data)) paste0("\n  data: ", e$data)
+        msg <- e$message
+        code <- e$code
+        data <- e$data
+        header <- c(
+          "{msg} [{code}]",
+          "i" = if (rlang::is_string(data)) "{data}"
+        )
+        cli::cli_abort(
+          header,
+          class = chromote_error_class("command"),
+          call = NULL,
+          code = e$code,
+          data = e$data
         )
       })
 
@@ -283,7 +305,8 @@ Chromote <- R6Class(
           timeout_message = paste0(
             "Chromote: timed out waiting for response to command ",
             msg$method
-          )
+          ),
+          timeout_class = chromote_error_class("command_timeout", "timeout")
         )
       }
 
@@ -317,10 +340,13 @@ Chromote <- R6Class(
     # method will print out the current debugging state.
     #' @param value If `TRUE`, enable debugging. If `FALSE`, disable debugging.
     debug_messages = function(value = NULL) {
-      if (is.null(value)) return(private$debug_messages_)
+      if (is.null(value)) {
+        return(private$debug_messages_)
+      }
 
-      if (!(identical(value, TRUE) || identical(value, FALSE)))
+      if (!(identical(value, TRUE) || identical(value, FALSE))) {
         stop("value must be TRUE or FALSE")
+      }
 
       private$debug_messages_ <- value
     },
@@ -418,7 +444,9 @@ Chromote <- R6Class(
     #'   applies when Chromote is connected to a local process.
     close = function(wait = TRUE) {
       if (!isFALSE(wait)) {
-        if (isTRUE(wait)) wait <- 10
+        if (isTRUE(wait)) {
+          wait <- 10
+        }
         check_number_whole(wait, min = 0)
       }
 
@@ -487,7 +515,9 @@ Chromote <- R6Class(
     },
 
     #' @field default_timeout Default timeout in seconds for \pkg{chromote} to
-    #' wait for a Chrome DevTools Protocol response.
+    #'   wait for a Chrome DevTools Protocol response. Initialized from the
+    #'   `chromote.timeout.command` option (which falls back to
+    #'   `chromote.timeout`); can be set on the object to override the option.
     default_timeout = 10,
     #' @field protocol Dynamic protocol implementation. For expert use only!
     protocol = NULL
@@ -496,6 +526,200 @@ Chromote <- R6Class(
   private = list(
     browser = NULL,
     ws = NULL,
+
+    # =========================================================================
+    # Initialization attempts
+    # =========================================================================
+
+    # The attempt (see `chrome_attempt_new()`) currently initializing, if any.
+    attempt = NULL,
+
+    # Runs the whole initial connection for `browser` under `attempt`, from a
+    # clean slate. The caller owns the attempt guard; this disarms it as its
+    # final step, once the connection and verification have succeeded. Any
+    # earlier error leaves the attempt armed so the guard cleans it up.
+    initialize_attempt = function(browser, attempt) {
+      private$attempt <- attempt
+      on.exit(private$attempt <- NULL, add = TRUE)
+
+      # Reset everything a previous failed attempt may have left behind.
+      private$browser <- browser
+      private$ws <- NULL
+      private$last_msg_id <- 0
+      private$command_callbacks <- fastmap()
+      private$event_manager <- NULL
+      private$sessions <- list()
+      private$child_loop <- create_loop(parent = current_loop())
+      chrome_attempt_register_loop(attempt, private$child_loop)
+
+      p <- self$connect(multi_session = private$multi_session, wait_ = FALSE)
+
+      # Populate methods while the connection is being established.
+      protocol_spec <- from_json(self$url("/json/protocol"))
+      self$protocol <- process_protocol(protocol_spec, self$.__enclos_env__)
+      # self$protocol is a list of domains, each of which is a list of
+      # methods. Graft the entries from self$protocol onto self
+      list2env(self$protocol, self)
+
+      private$event_manager <- EventManager$new(self)
+
+      self$wait_for(p)
+
+      private$verify_attempt(attempt)
+
+      private$register_default_event_listeners()
+
+      # Only now is the attempt complete, so only now is `protocol` fixed.
+      lockBinding("protocol", self)
+      chrome_attempt_disarm(attempt)
+      invisible(self)
+    },
+
+    # Hook that runs after the initial handshake and before the attempt is
+    # accepted. For a local browser it proves that the endpoint belongs to the
+    # OS process chromote launched, using a single read-only
+    # SystemInfo.getProcessInfo request. This is the only command allowed
+    # before ownership is established, so an error here fails the attempt:
+    # the attempt guard closes chromote's own WebSocket and reaps its own
+    # process, and never sends a controlling command to the endpoint. Remote
+    # browsers have no spawned process to compare against and skip the check.
+    verify_attempt = function(attempt) {
+      if (!private$browser$is_local()) {
+        return(invisible(TRUE))
+      }
+
+      expected_pid <- private$browser$get_process()$get_pid()
+
+      result <- tryCatch(
+        if (private$multi_session) {
+          private$request_process_info()
+        } else {
+          # The session's own connection is a page target, which does not
+          # support SystemInfo.getProcessInfo, so ask the browser target
+          # directly.
+          private$request_process_info_from_browser_target()
+        },
+        error = identity
+      )
+
+      if (inherits(result, "error")) {
+        chromote_ownership_error(
+          problem = "the read-only identity request SystemInfo.getProcessInfo failed.",
+          expected_pid = expected_pid,
+          parent = result
+        )
+      }
+
+      observed_pid <- chromote_browser_pid_from_process_info(result)
+
+      if (is.character(observed_pid)) {
+        # The result does not identify exactly one usable browser process.
+        chromote_ownership_error(
+          problem = observed_pid,
+          expected_pid = expected_pid
+        )
+      }
+
+      # An exact match is the common case and never touches `ps`. A launcher
+      # such as xvfb-run starts the browser as a descendant of the process
+      # chromote spawned, so a different pid is still owned when it belongs to
+      # that process's tree; only a mismatch outside the tree is foreign.
+      if (
+        observed_pid != as.numeric(expected_pid) &&
+          !pid_is_descendant(expected_pid, observed_pid)
+      ) {
+        chromote_ownership_error(
+          problem = paste(
+            "the endpoint's browser process is not the process chromote launched."
+          ),
+          expected_pid = expected_pid,
+          observed_pid = observed_pid
+        )
+      }
+
+      invisible(TRUE)
+    },
+
+    # Sends SystemInfo.getProcessInfo over the session's own connection, which
+    # is a browser target in multi-session mode.
+    request_process_info = function() {
+      # Like connect(), the request runs in the child loop's context so the
+      # response's promise callbacks are scheduled on the loop that wait_for()
+      # runs.
+      with_loop(private$child_loop, {
+        # Read availability from the attempt's own freshly fetched protocol,
+        # not from the grafted binding: a failed previous attempt's domains
+        # are not removed from `self`, so `self$SystemInfo` alone could name
+        # a stale method.
+        system_info <- self$protocol$SystemInfo
+        if (is.null(system_info) || !is.function(system_info$getProcessInfo)) {
+          stop(
+            "the browser's protocol does not expose SystemInfo.getProcessInfo"
+          )
+        }
+        system_info$getProcessInfo(wait_ = TRUE)
+      })
+    },
+
+    # Sends the same request over a short-lived connection to the browser
+    # target, for sessions whose own connection is a page target. The
+    # connection exists only for this one read-only request and is always
+    # closed before returning, whether or not the request succeeds.
+    request_process_info_from_browser_target = function() {
+      ws_url <- fromJSON(self$url("/json/version"))$webSocketDebuggerUrl
+      timeout <- chromote_timeout("connect")
+      request_id <- 1L
+
+      with_loop(private$child_loop, {
+        ws <- WebSocket$new(ws_url, autoConnect = FALSE)
+        on.exit(
+          try(
+            if (ws$readyState() %in% c(0L, 1L)) ws$close(),
+            silent = TRUE
+          ),
+          add = TRUE
+        )
+
+        p <- promise_resolve(TRUE)$then(function(value) {
+          promise_timeout(
+            promise(function(resolve, reject) {
+              ws$onMessage(function(event) {
+                msg <- from_json(event$data)
+                if (!identical(as.integer(msg$id), request_id)) {
+                  return()
+                }
+                if (!is.null(msg$error)) {
+                  reject(simpleError(msg$error$message %||% "request failed"))
+                } else {
+                  resolve(msg$result)
+                }
+              })
+              ws$onClose(function(event) {
+                reject(simpleError(
+                  "the browser closed the connection before it answered"
+                ))
+              })
+              ws$onOpen(function(event) {
+                ws$send(toJSON(
+                  list(id = request_id, method = "SystemInfo.getProcessInfo"),
+                  auto_unbox = TRUE
+                ))
+              })
+            }),
+            timeout = timeout,
+            timeout_message = paste0(
+              "Chromote: timed out waiting for the browser to identify itself. ",
+              "Use `options(chromote.timeout.connect = <larger value>)` ",
+              "to increase the timeout."
+            ),
+            timeout_class = chromote_error_class("connect_timeout", "timeout")
+          )
+        })
+
+        ws$connect()
+        self$wait_for(p)
+      })
+    },
 
     # =========================================================================
     # Browser commands
@@ -518,7 +742,9 @@ Chromote <- R6Class(
     invoke_command_callback = function(id, value, error) {
       id <- as.character(id)
 
-      if (!private$command_callbacks$has(id)) return()
+      if (!private$command_callbacks$has(id)) {
+        return()
+      }
 
       handlers <- private$command_callbacks$get(id)
 
@@ -549,7 +775,9 @@ Chromote <- R6Class(
       self$protocol$Target$detachedFromTarget(function(msg) {
         sid <- msg$sessionId
         session <- private$sessions[[sid]]
-        if (is.null(session)) return()
+        if (is.null(session)) {
+          return()
+        }
 
         private$sessions[[sid]] <- NULL
         session$mark_closed(TRUE)
@@ -564,7 +792,7 @@ Chromote <- R6Class(
 
     on_message = function(msg) {
       self$debug_log("RECV ", msg$data)
-      data <- fromJSON(msg$data, simplifyVector = FALSE)
+      data <- from_json(msg$data)
 
       if (!is.null(data$method)) {
         # This is an event notification.
@@ -601,6 +829,183 @@ Chromote <- R6Class(
     child_loop = NULL
   )
 )
+
+# Extract the OS process id of the browser process from a
+# `SystemInfo.getProcessInfo` result.
+#
+# Chromium reports the browser process's OS pid in the `id` field of the
+# process entry whose `type` is "browser" (this holds on Chrome 128 and
+# current versions alike); newer schemas may name the field `osProcessId`, so
+# both are accepted.
+#
+# Returns the pid as a double, or a character string describing why the result
+# does not identify exactly one usable browser process.
+chromote_browser_pid_from_process_info <- function(result) {
+  processes <- result$processInfo
+
+  if (is.null(processes) || !is.list(processes)) {
+    return(
+      "the SystemInfo.getProcessInfo result does not include a process list."
+    )
+  }
+
+  browsers <- processes[vapply(
+    processes,
+    function(process) identical(process$type, "browser"),
+    logical(1)
+  )]
+
+  if (length(browsers) == 0L) {
+    return(
+      "the SystemInfo.getProcessInfo result does not include a browser process entry."
+    )
+  }
+
+  if (length(browsers) > 1L) {
+    return(sprintf(
+      "the SystemInfo.getProcessInfo result includes %d browser process entries.",
+      length(browsers)
+    ))
+  }
+
+  browser <- browsers[[1]]
+  pid <- browser$osProcessId
+  if (is.null(pid)) {
+    pid <- browser$id
+  }
+
+  if (
+    !is.numeric(pid) ||
+      length(pid) != 1L ||
+      is.na(pid) ||
+      pid <= 0
+  ) {
+    return(
+      "the browser process entry does not report a usable OS process id."
+    )
+  }
+
+  as.numeric(pid)
+}
+
+# Whether `observed_pid` is a descendant of `expected_pid`, found by walking
+# the process tree with the suggested {ps} package. Only used after the
+# endpoint's pid failed to equal the spawned process's pid, so the walk adds
+# nothing to the common path.
+#
+# The walk visits children level by level and stops after `max_depth` levels
+# (browser launchers such as xvfb-run are shallow wrappers), so it is bounded
+# even for a deep or cyclic process listing. Anything that prevents a
+# definite "yes" returns FALSE, which keeps the strict ownership failure: {ps}
+# not installed, the expected process gone, or any error while listing
+# children.
+pid_is_descendant <- function(expected_pid, observed_pid, max_depth = 4L) {
+  if (!ps_available()) {
+    return(FALSE)
+  }
+
+  tryCatch(
+    {
+      target <- as.integer(observed_pid)
+      frontier <- as.integer(expected_pid)
+      seen <- frontier
+
+      for (depth in seq_len(max_depth)) {
+        children <- unique(unlist(lapply(frontier, process_child_pids)))
+        if (target %in% children) {
+          return(TRUE)
+        }
+        frontier <- setdiff(children, seen)
+        if (length(frontier) == 0L) {
+          break
+        }
+        seen <- c(seen, frontier)
+      }
+
+      FALSE
+    },
+    error = function(e) FALSE
+  )
+}
+
+ps_available <- function() {
+  requireNamespace("ps", quietly = TRUE)
+}
+
+# The WebSocket URL of the page to control from a `/json` target list (as
+# parsed by `fromJSON()`: a data frame with one row per target). Targets other
+# than pages cannot be driven as a session, and a page another client is
+# already attached to has no `webSocketDebuggerUrl`.
+page_target_ws_url <- function(targets) {
+  urls <- NULL
+  if (
+    is.data.frame(targets) &&
+      all(c("type", "webSocketDebuggerUrl") %in% names(targets))
+  ) {
+    urls <- targets$webSocketDebuggerUrl[targets$type == "page"]
+    urls <- urls[!is.na(urls) & nzchar(urls)]
+  }
+  if (length(urls) == 0) {
+    rlang::abort(
+      "The browser does not have a page target that chromote can connect to.",
+      class = chromote_error_class("no_page_target")
+    )
+  }
+  urls[[1]]
+}
+
+# Pids of the direct children of process `pid`.
+process_child_pids <- function(pid) {
+  children <- ps::ps_children(ps::ps_handle(pid = pid))
+  vapply(children, ps::ps_pid, integer(1))
+}
+
+# A retryable ownership-check failure for a local launch attempt. The
+# `with_random_port()` loop retries these with a fresh candidate port; no
+# `stop_port_search` class is attached on purpose. `problem` says what could
+# not be proven; `expected_pid` is the pid of the process chromote launched
+# (known for every local attempt) and `observed_pid` the pid the endpoint
+# reported, when either is known. `parent` retains the underlying request
+# error, if any.
+chromote_ownership_error <- function(
+  problem,
+  expected_pid = NULL,
+  observed_pid = NULL,
+  parent = NULL
+) {
+  msg <- sprintf("Browser ownership check failed: %s", problem)
+  if (!is.null(expected_pid)) {
+    msg <- c(
+      msg,
+      "i" = sprintf(
+        "chromote launched the browser process with pid %s.",
+        expected_pid
+      )
+    )
+  }
+  if (!is.null(observed_pid)) {
+    msg <- c(
+      msg,
+      "i" = sprintf(
+        "The endpoint reports a browser process with pid %s.",
+        observed_pid
+      )
+    )
+  }
+  msg <- c(
+    msg,
+    "i" = "chromote will not control or close an endpoint it cannot prove it launched."
+  )
+
+  rlang::abort(
+    msg,
+    class = chromote_error_class("browser_ownership"),
+    expected_pid = expected_pid,
+    observed_pid = observed_pid,
+    parent = parent,
+    call = NULL
+  )
+}
 
 globals$default_chromote <- NULL
 
@@ -651,14 +1056,122 @@ cache_value <- function(fn) {
     value
   }
 }
-# inspired by https://www.npmjs.com/package/is-docker
+# Detects whether the current process is running inside an OCI-style container,
+# such as Docker, Podman, containerd/Kubernetes, LXC or systemd-nspawn. Inspired
+# by https://www.npmjs.com/package/is-docker and
+# https://www.npmjs.com/package/is-inside-container.
 # This should not change over time. Cache it
-is_inside_docker <- cache_value(function() {
-  file.exists("/.dockerenv") ||
-    (is_linux() &&
-      file.exists("/proc/self/cgroup") &&
-      any(grepl("docker", readLines("/proc/self/cgroup"), fixed = TRUE)))
+is_inside_container <- cache_value(function() {
+  has_container_marker_file() ||
+    has_container_env_var() ||
+    cgroup_indicates_container() ||
+    mountinfo_indicates_container()
 })
+
+# Marker files left behind by container runtimes at the root of the container's
+# filesystem. Each helper below takes its input as an argument so it can be
+# tested without running inside an actual container.
+has_container_marker_file <- function(root = "/") {
+  markers <- c(
+    ".dockerenv", # Docker
+    ".containerenv", # Podman
+    file.path("run", ".containerenv"), # Podman
+    file.path("run", "systemd", "container") # systemd-nspawn, LXC, Podman
+  )
+  any(file.exists(file.path(root, markers)))
+}
+
+# Environment variables set by container runtimes: Podman and LXC set
+# `container`, Kubernetes injects `KUBERNETES_SERVICE_HOST` into every pod.
+has_container_env_var <- function(
+  container = Sys.getenv("container"),
+  kubernetes = Sys.getenv("KUBERNETES_SERVICE_HOST")
+) {
+  nzchar(container) || nzchar(kubernetes)
+}
+
+# Cgroup membership strings. Only reliable with cgroup v1; with cgroup v2 and
+# private cgroup namespaces (the Docker default) this reads `0::/`.
+cgroup_container_patterns <- "docker|kubepods|containerd|libpod|lxc"
+cgroup_indicates_container <- function(
+  lines = if (file.exists("/proc/self/cgroup")) {
+    readLines("/proc/self/cgroup")
+  } else {
+    character()
+  }
+) {
+  any(grepl(cgroup_container_patterns, lines))
+}
+
+# Per-container directories mounted into the container filesystem by Docker and
+# the kubelet. More reliable than the cgroup check on cgroup v2 hosts.
+mountinfo_container_patterns <- "/docker/containers/|/kubelet/pods/"
+mountinfo_indicates_container <- function(
+  lines = if (file.exists("/proc/self/mountinfo")) {
+    readLines("/proc/self/mountinfo")
+  } else {
+    character()
+  }
+) {
+  any(grepl(mountinfo_container_patterns, lines))
+}
+
+# Chrome refuses to run as root without --no-sandbox, whatever the container
+# runtime, so this is the strongest single signal for containerized setups.
+is_root_user <- function() {
+  identical(effective_user(), "root")
+}
+
+effective_user <- function() {
+  Sys.info()[["effective_user"]]
+}
+
+chrome_disable_sandbox <- function() {
+  option <- getOption("chromote.disable_sandbox")
+  if (!is.null(option)) {
+    return(normalize_chrome_disable_sandbox(option))
+  }
+
+  env <- Sys.getenv("CHROMOTE_DISABLE_SANDBOX", unset = "")
+  if (!nzchar(env)) {
+    return("auto")
+  }
+  normalize_chrome_disable_sandbox(env, "CHROMOTE_DISABLE_SANDBOX")
+}
+
+normalize_chrome_disable_sandbox <- function(
+  value,
+  source = "chromote.disable_sandbox"
+) {
+  if (is.logical(value) && length(value) == 1 && !is.na(value)) {
+    return(if (value) "always" else "never")
+  }
+
+  if (is.character(value) && length(value) == 1 && !is.na(value)) {
+    value <- tolower(trimws(value))
+    normalized <- switch(
+      value,
+      auto = "auto",
+      never = ,
+      `0` = ,
+      no = ,
+      false = "never",
+      always = ,
+      `1` = ,
+      yes = ,
+      true = "always"
+    )
+    if (!is.null(normalized)) {
+      return(normalized)
+    }
+  }
+
+  rlang::arg_match(
+    value,
+    c("auto", "never", "always"),
+    error_arg = source
+  )
+}
 
 # This is a _fast_ function. Do not cache it.
 is_inside_ci <- function() {
@@ -690,12 +1203,23 @@ is_missing_linux_user <- cache_value(function() {
 #'     (if not, check runs on GHA never terminate).
 #'   * Disables GPU hardware acceleration. If software renderer is not in place, then the GPU process won't launch.
 #' * [`"--no-sandbox"`](https://peter.sh/experiments/chromium-command-line-switches/#no-sandbox)
-#'   * Only added when `CI` system environment variable is set, when the
-#'     user on a Linux system is not set, or when executing inside a Docker container.
-#'   * Disables the sandbox for all process types that are normally sandboxed. Meant to be used as a browser-level switch for testing purposes only
+#'   * When `chromote.disable_sandbox` is `"auto"` (the default), added when
+#'     the `CI` system environment variable is set, when the user on a Linux
+#'     system is not set, when running as root, or when executing inside a
+#'     container (Docker, Podman, containerd/Kubernetes, LXC, ...).
+#'   * Container detection is a reliability heuristic, not a test of whether
+#'     Chrome's sandbox can work. Set `chromote.disable_sandbox = "never"` or
+#'     `CHROMOTE_DISABLE_SANDBOX=never` before launching Chrome to skip these
+#'     checks and keep the sandbox enabled. Use `"always"` to add the flag
+#'     without detection. See [chromote-options].
+#'   * Disables the sandbox for all process types that are normally sandboxed,
+#'     reducing protection when rendering untrusted content. Meant to be used
+#'     as a browser-level switch for testing purposes only.
+#'   * Arguments supplied with [set_chrome_args()] or `Chrome$new(args = ...)`
+#'     take precedence over this automatic behavior.
 #' * [`"--disable-dev-shm-usage"`](https://peter.sh/experiments/chromium-command-line-switches/#disable-dev-shm-usage)
-#'   * Only added when `CI` system environment variable is set or when inside a docker instance.
-#'   * The `/dev/shm` partition is too small in certain VM environments, causing Chrome to fail or crash.
+#'   * Added on Linux, or when `CI` system environment variable is set.
+#'   * The `/dev/shm` partition is too small in certain VM and container environments, causing Chrome to fail or crash.
 #' * [`"--force-color-profile=srgb"`](https://peter.sh/experiments/chromium-command-line-switches/#force-color-profile)
 #'   * This means that screenshots taken on a laptop plugged into an external
 #'     monitor will often have subtly different colors than one taken when
@@ -714,13 +1238,22 @@ is_missing_linux_user <- cache_value(function() {
 #'   information.
 #' @export
 default_chrome_args <- function() {
+  disable_sandbox <- chrome_disable_sandbox()
+
   c(
     # Empirically, appears to be needed for check runs to terminate on GHA
     if (is_windows()) "--disable-gpu",
 
     # > Note: --no-sandbox is not needed if you properly setup a user in the container.
     # https://developers.google.com/web/updates/2017/04/headless-chrome
-    if (is_inside_ci() || is_missing_linux_user() || is_inside_docker()) {
+    if (
+      disable_sandbox == "always" ||
+        (disable_sandbox == "auto" &&
+          (is_inside_ci() ||
+            is_missing_linux_user() ||
+            is_root_user() ||
+            is_inside_container()))
+    ) {
       "--no-sandbox"
     },
 
@@ -728,7 +1261,9 @@ default_chrome_args <- function() {
     # using `/tmp` disk folder, rather than shared memory folder `/dev/shm`.
     # This will make things more stable at the cost of accessing disk more often.
     # Great discussion: https://github.com/puppeteer/puppeteer/issues/1834
-    if (is_inside_ci() || is_inside_docker()) {
+    # Like Puppeteer and Playwright, always add this on Linux: `/dev/shm` is
+    # routinely too small in containers, whatever the runtime.
+    if (is_linux() || is_inside_ci()) {
       "--disable-dev-shm-usage" # required bc the target easily crashes
     },
 

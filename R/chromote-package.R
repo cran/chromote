@@ -17,8 +17,28 @@
 #'   Headless mode for Chrome. Can be `"old"` or `"new"`. See
 #'   [Chrome Headless mode](https://developer.chrome.com/docs/chromium/new-headless)
 #'   for more details.
+#' * `chromote.disable_sandbox`, `CHROMOTE_DISABLE_SANDBOX` \cr
+#'   Controls whether chromote adds `--no-sandbox` to the default Chrome
+#'   arguments. `"auto"` (the default) detects environments where Chrome's
+#'   sandbox may not work; `"never"` skips these checks and never adds the flag;
+#'   and `"always"` skips these checks and always adds it. Explicit arguments
+#'   supplied with [set_chrome_args()] or `Chrome$new(args = ...)` are unaffected.
+#'   The R option also accepts `TRUE` and `FALSE`, equivalent to `"always"` and
+#'   `"never"`. Both settings accept the case-insensitive string aliases
+#'   `"1"`, `"yes"`, and `"true"` for `"always"`, and `"0"`, `"no"`, and
+#'   `"false"` for `"never"`.
 #' * `chromote.timeout` \cr
-#'   Timeout (in seconds) for Chrome to launch or connect. Default is `10`.
+#'   Default timeout (in seconds) for \pkg{chromote} operations. Used as the
+#'   fallback for the scoped timeout options below when they are not set.
+#'   Default is `10`.
+#' * `chromote.timeout.connect` \cr
+#'   Timeout (in seconds) for Chrome to launch or connect. Falls back to
+#'   `chromote.timeout` when unset. Default is `10`.
+#' * `chromote.timeout.command` \cr
+#'   Timeout (in seconds) for Chrome DevTools Protocol commands, used to
+#'   initialize the `default_timeout` field of a new [Chromote] object (and
+#'   inherited by its `ChromoteSession`s). Falls back to `chromote.timeout`
+#'   when unset. Default is `10`.
 #' * `chromote.launch.echo_cmd` \cr
 #'   Echo the command used to launch Chrome to the console for debugging.
 #'   Default is `FALSE`.

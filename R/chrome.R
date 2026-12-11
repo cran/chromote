@@ -18,23 +18,42 @@ Chrome <- R6Class(
     #'   See
     #'   [here](https://peter.sh/experiments/chromium-command-line-switches/)
     #'   for a list of possible arguments. Defaults to [`get_chrome_args()`].
+    #'   Unless `--user-data-dir` is supplied, Chrome uses a unique profile
+    #'   directory under `tempdir()`, which R removes on normal R session exit.
     #' @return A new `Chrome` object.
     #' @seealso [`get_chrome_args()`]
     initialize = function(path = find_chrome(), args = get_chrome_args()) {
       if (is.null(path)) {
         stop("Invalid path to Chrome")
       }
-      res <- launch_chrome(path, args)
-      private$host <- "127.0.0.1"
-      private$process <- res$process
-      private$port <- res$port
-      private$path <- path
+      private$adopt(path, launch_chrome(path, args))
     },
     #' @description Browser application path
     get_path = function() private$path
   ),
   private = list(
-    path = NULL
+    path = NULL,
+    # Takes ownership of an already launched browser, so that every way of
+    # constructing a local `Chrome` sets exactly the same fields.
+    adopt = function(path, res) {
+      private$host <- "127.0.0.1"
+      private$process <- res$process
+      private$port <- res$port
+      private$path <- path
+    }
+  )
+)
+
+# A `Chrome` whose process was already launched by `launch_chrome_impl()`.
+# `Chromote$new()` runs the launch itself so that the launch and the initial
+# connection are one guarded attempt per port. With a `NULL` classname the
+# class vector is the same as a plain `Chrome`'s, so the subclass is
+# indistinguishable from the exported class.
+ChromeLaunched <- R6Class(
+  NULL,
+  inherit = Chrome,
+  public = list(
+    initialize = function(path, res) private$adopt(path, res)
   )
 )
 
@@ -88,7 +107,7 @@ ChromeRemote <- R6Class(
 #' the Chrome DevTools Protocol. There are many such browser variants,
 #' including [Google Chrome](https://www.google.com/chrome/),
 #' [Chromium](https://www.chromium.org/chromium-projects/),
-#' [Microsoft Edge](https://www.microsoft.com/en-us/edge) and others.
+#' [Microsoft Edge](https://explore.microsoft.com/en-us/edge/) and others.
 #'
 #' If you want \pkg{chromote} to use a specific browser, set the
 #' `CHROMOTE_CHROME` environment variable to the full path to the browser's
@@ -374,7 +393,8 @@ find_chrome_linux <- function() {
   for (path in possible_names) {
     path <- Sys.which(path)
     if (nzchar(path)) {
-      return(path)
+      # `Sys.which()` names the result after the binary
+      return(unname(path))
     }
   }
 
@@ -386,7 +406,9 @@ inform_if_chrome_not_found <- function(
   searched_for = "Google Chrome was",
   extra_advice = ""
 ) {
-  if (!is.null(path)) return(invisible(path))
+  if (!is.null(path)) {
+    return(invisible(path))
+  }
 
   message(
     searched_for,
@@ -424,39 +446,324 @@ chrome_headless_mode <- function() {
   sprintf("--headless=%s", mode)
 }
 
+# A DevTools response is required so that an unrelated service holding the
+# port doesn't count.
+chrome_debug_port_open <- function(port) {
+  handle <- curl::new_handle(timeout_ms = 1000, connecttimeout_ms = 1000)
+  tryCatch(
+    {
+      response <- curl::curl_fetch_memory(
+        sprintf("http://127.0.0.1:%d/json/version", port),
+        handle = handle
+      )
+      identical(response$status_code, 200L) &&
+        grepl('"Browser"', rawToChar(response$content), fixed = TRUE)
+    },
+    error = function(e) FALSE
+  )
+}
+
+# The relaunched child needs a moment to start serving the port.
+chrome_wait_for_debug_port <- function(port, timeout = 3) {
+  end <- Sys.time() + timeout
+  repeat {
+    if (chrome_debug_port_open(port)) {
+      return(TRUE)
+    }
+    if (Sys.time() >= end) {
+      return(FALSE)
+    }
+    Sys.sleep(0.1)
+  }
+}
+
+# Browser-specific advice for launch failures, keyed by executable name.
+browser_launch_advice <- function(path) {
+  if (is.null(path)) {
+    return(NULL)
+  }
+
+  name <- tolower(basename(path))
+  name <- sub("\\.exe$", "", name)
+  name <- switch(name, "microsoft edge" = "msedge", name)
+
+  switch(
+    name,
+    msedge = c(
+      "Microsoft Edge can relaunch itself on startup. Try adding {.code --edge-skip-compat-layer-relaunch} to the browser arguments with {.fn chromote::set_chrome_args}."
+    )
+  )
+}
+
+# Chrome reports these errors when it cannot create its sandbox, e.g. when
+# running as root in a container without --no-sandbox, or when the kernel or
+# seccomp profile blocks the user namespace sandbox. Whatever container
+# detection missed, the browser's own error message is the ground truth.
+chrome_sandbox_error_patterns <- c(
+  "No usable sandbox!",
+  "Running as root without --no-sandbox",
+  "Failed to move to new namespace",
+  "crbug.com/312537",
+  "crbug.com/638180"
+)
+
+chrome_sandbox_advice <- function(error_logs = "") {
+  matches <- vapply(
+    chrome_sandbox_error_patterns,
+    grepl,
+    logical(1),
+    x = error_logs,
+    fixed = TRUE
+  )
+  if (!any(matches)) {
+    return(NULL)
+  }
+
+  paste0(
+    "Chrome could not start its sandbox. Try adding --no-sandbox to the browser arguments with set_chrome_args(), or run Chrome as a non-root user in an environment that allows user namespaces."
+  )
+}
+
 launch_chrome <- function(path = find_chrome(), args = get_chrome_args()) {
   if (is.null(path)) {
     stop("Invalid path to Chrome")
   }
 
-  res <- with_random_port(launch_chrome_impl, path = path, args = args)
-  res
+  # Used by `Chrome$new()`. Each candidate port is one attempt, so a process
+  # that never serves a usable endpoint is cleaned up before the next port.
+  # `Chromote$new()` runs its own loop, covering the connection as well.
+  with_random_port(
+    function(port) {
+      attempt <- chrome_attempt_new()
+      with_chrome_attempt(attempt, {
+        res <- launch_chrome_impl(path, args, port, attempt)
+        chrome_attempt_disarm(attempt)
+        res
+      })
+    }
+  )
 }
 
-launch_chrome_impl <- function(path, args, port) {
-  # Create temp locations for logs and crashes, grouped by chromote session
+# =============================================================================
+# Local launch attempts
+# =============================================================================
+#
+# One attempt covers everything chromote does for a single candidate port:
+# spawning the process, discovering its DevTools endpoint and, for `Chromote`,
+# the WebSocket handshake and verification. The attempt records what it created
+# and a guard (`with_chrome_attempt()`) cleans up exactly that if the attempt
+# fails, is interrupted, or exits any other way before `chrome_attempt_disarm()`.
+#
+# Cleanup uses only the registered process handle and WebSocket. It never sends
+# `Browser.close` or another CDP command, because the endpoint is not yet known
+# to belong to the process chromote started.
+chrome_attempt_new <- function() {
+  attempt <- new.env(parent = emptyenv())
+  attempt$armed <- TRUE
+  attempt$process <- NULL
+  attempt$ws <- NULL
+  attempt$loop <- NULL
+  attempt
+}
+
+chrome_attempt_register_process <- function(attempt, process) {
+  attempt$process <- process
+  invisible(attempt)
+}
+
+chrome_attempt_register_ws <- function(attempt, ws) {
+  attempt$ws <- ws
+  invisible(attempt)
+}
+
+chrome_attempt_register_loop <- function(attempt, loop) {
+  attempt$loop <- loop
+  invisible(attempt)
+}
+
+# Keep the process and connection alive; they now belong to the caller.
+chrome_attempt_disarm <- function(attempt) {
+  attempt$armed <- FALSE
+  attempt$process <- NULL
+  attempt$ws <- NULL
+  attempt$loop <- NULL
+  invisible(attempt)
+}
+
+with_chrome_attempt <- function(attempt, code) {
+  on.exit(chrome_attempt_cleanup(attempt), add = TRUE)
+  code
+}
+
+# Time to wait after SIGTERM before killing, and after the kill before giving up
+# on reaping, in milliseconds.
+chrome_attempt_term_grace <- 2000
+chrome_attempt_reap_wait <- 1000
+
+# Idempotent; does nothing once disarmed. Each step is isolated so that a
+# failure in one never skips the others or masks the error that ended the
+# attempt.
+chrome_attempt_cleanup <- function(attempt) {
+  if (!isTRUE(attempt$armed)) {
+    return(invisible())
+  }
+  attempt$armed <- FALSE
+
+  ws <- attempt$ws
+  process <- attempt$process
+  loop <- attempt$loop
+  attempt$ws <- NULL
+  attempt$process <- NULL
+  attempt$loop <- NULL
+
+  if (!is.null(ws)) {
+    try(
+      if (ws$readyState() %in% c(0L, 1L)) {
+        ws$close()
+      },
+      silent = TRUE
+    )
+  }
+
+  if (!is.null(process)) {
+    # A wrapper launcher can exit on SIGTERM while a descendant ignores it, and
+    # once the wrapper is gone its descendants can no longer be found. Record
+    # them while the wrapper is alive so survivors can be killed afterward.
+    descendants <- chrome_attempt_descendants(process)
+
+    try(
+      if (process$is_alive()) {
+        process$signal(tools::SIGTERM)
+        process$wait(chrome_attempt_term_grace)
+      },
+      silent = TRUE
+    )
+    try(
+      if (process$is_alive()) {
+        process$kill()
+      },
+      silent = TRUE
+    )
+    # Reap through the handle, including a process that had already exited.
+    try(process$wait(chrome_attempt_reap_wait), silent = TRUE)
+    chrome_attempt_kill_survivors(descendants)
+  }
+
+  if (!is.null(loop)) {
+    try(later::destroy_loop(loop), silent = TRUE)
+  }
+
+  invisible()
+}
+
+# `ps` handles for every descendant of a spawned process that is still alive.
+# Handles carry the process creation time, so a recycled pid is never mistaken
+# for the original descendant. Best effort: returns an empty list when `ps` is
+# unavailable or the process cannot be inspected.
+chrome_attempt_descendants <- function(process) {
+  if (!ps_available()) {
+    return(list())
+  }
+  tryCatch(
+    {
+      if (!process$is_alive()) {
+        return(list())
+      }
+      ps::ps_children(ps::ps_handle(pid = process$get_pid()), recursive = TRUE)
+    },
+    error = function(cnd) list()
+  )
+}
+
+chrome_attempt_kill_survivors <- function(descendants) {
+  for (handle in descendants) {
+    try(
+      if (ps::ps_is_running(handle)) {
+        ps::ps_kill(handle)
+      },
+      silent = TRUE
+    )
+  }
+  invisible()
+}
+
+# Whether the DevTools protocol endpoint answers. The request is bounded by
+# `timeout` seconds (the remaining polling budget), so a listener that accepts
+# the connection but never responds cannot outlast the caller's deadline.
+# Any failure, including a timeout, is signaled as an error so that the caller
+# keeps polling until its own deadline.
+chrome_protocol_endpoint_ready <- function(port, timeout = 1) {
+  timeout_ms <- max(1L, as.integer(ceiling(timeout * 1000)))
+  handle <- curl::new_handle(
+    timeout_ms = timeout_ms,
+    connecttimeout_ms = timeout_ms
+  )
+  response <- curl::curl_fetch_memory(
+    sprintf("http://127.0.0.1:%d/json/protocol", port),
+    handle = handle
+  )
+  if (!identical(response$status_code, 200L)) {
+    stop("the DevTools protocol endpoint did not return HTTP 200")
+  }
+  TRUE
+}
+
+launch_chrome_impl <- function(path, args, port, attempt) {
+  # Create temp locations for logs, crashes, and profiles, grouped by launch
   tmp_session <- tempfile("chrome-", fileext = "%s")
   path_dir_crash <- sprintf(tmp_session, "-crashpad")
   path_stdout <- sprintf(tmp_session, "-stdout.log")
   path_stderr <- sprintf(tmp_session, "-stderr.log")
 
-  p <- process$new(
-    command = path,
-    args = c(
-      chrome_headless_mode(),
-      paste0("--remote-debugging-port=", port),
-      paste0("--remote-allow-origins=http://127.0.0.1:", port),
-      paste0("--crash-dumps-dir=", path_dir_crash),
+  # Chrome's implicit profile survives forced shutdowns; R cleans up tempdir().
+  if (!any(grepl("^--user-data-dir($|=)", args))) {
+    args <- c(
+      paste0("--user-data-dir=", sprintf(tmp_session, "-profile")),
       args
+    )
+  }
+
+  # Skip candidates that already have a listener before spawning Chrome.
+  if (port_has_listener(port)) {
+    rlang::abort(
+      sprintf(
+        "Port 127.0.0.1:%d already has a listener, so it cannot be used for Chrome's debugging port.",
+        port
+      ),
+      class = chromote_error_class("port_occupied")
+    )
+  }
+
+  # A spawn failure does not depend on the port, so stop the port search here.
+  p <- tryCatch(
+    process$new(
+      command = path,
+      args = c(
+        chrome_headless_mode(),
+        paste0("--remote-debugging-port=", port),
+        paste0("--remote-allow-origins=http://127.0.0.1:", port),
+        paste0("--crash-dumps-dir=", path_dir_crash),
+        args
+      ),
+      supervise = TRUE,
+      stdout = path_stdout,
+      stderr = path_stderr,
+      echo_cmd = getOption("chromote.launch.echo_cmd", FALSE)
     ),
-    supervise = TRUE,
-    stdout = path_stdout,
-    stderr = path_stderr,
-    echo_cmd = getOption("chromote.launch.echo_cmd", FALSE)
+    error = function(cnd) {
+      cli::cli_abort(
+        "Failed to start Chrome. The operating system could not launch the executable at {.path {path}}. Check that the path exists and is executable, or run {.code chromote_info()} to check your settings.",
+        class = chromote_error_class("stop_port_search", legacy = TRUE),
+        # processx wraps the informative OS error in an uninformative "Native
+        # call to processx_exec failed" layer; keep only the leaf.
+        parent = cnd$parent %||% cnd
+      )
+    }
   )
+  chrome_attempt_register_process(attempt, p)
 
   connected <- FALSE
-  timeout <- getOption("chromote.timeout", 10)
+  timeout <- chromote_timeout("connect")
   end <- Sys.time() + timeout
   while (!connected && Sys.time() < end) {
     if (!p$is_alive()) {
@@ -464,31 +771,71 @@ launch_chrome_impl <- function(path, args, port) {
       error_logs <- paste(readLines(error_logs_path), collapse = "\n")
       stdout_file <- p$get_output_file()
 
+      # If the debugging port is open, the browser relaunched itself and a
+      # child process holds the port; retrying would orphan more browsers
+      # (#243).
+      if (chrome_wait_for_debug_port(port)) {
+        rlang::abort(
+          c(
+            sprintf(
+              "The browser process exited before chromote could connect to it, but the debugging port at 127.0.0.1:%d is open. The browser probably relaunched itself and the port is now served by a child process that chromote did not launch and cannot supervise.",
+              port
+            ),
+            browser_launch_advice(path),
+            sprintf("Browser log file: %s", error_logs_path)
+          ),
+          class = chromote_error_class(
+            "browser_relaunch",
+            "stop_port_search",
+            legacy = TRUE
+          )
+        )
+      }
+
+      # Every other early exit recurs on every candidate port, so stop the
+      # port search with the browser's own diagnostics. A message that merely
+      # looks like a port conflict (e.g. a bind failure in the browser's
+      # logs) does not change this: the process is gone and no browser
+      # serves the port.
       verify <- chrome_verify()
 
-      stop(
-        "Failed to start chrome. ",
+      msg <- "Failed to start Chrome. "
+      msg <- c(
+        msg,
         if (verify$status == 0) {
           "Chrome is available on your system, so this error may be a configuration issue. "
         } else {
           "Chrome does not appear to be runnable on your system. "
         },
-        "Try `chromote_info()` to check and verify your settings. ",
-        if (nzchar(error_logs)) {
+        "Try `chromote_info()` to check and verify your settings. "
+      )
+      sandbox_advice <- chrome_sandbox_advice(error_logs)
+      if (!is.null(sandbox_advice)) {
+        msg <- c(msg, "\n\n", sandbox_advice)
+      }
+      if (nzchar(error_logs)) {
+        msg <- c(
+          msg,
           sprintf(
             "\nLog file: %s\nError:\n%s",
             error_logs_path,
             trimws(error_logs)
           )
-        } else {
-          "No error messages were logged."
-        },
-        if (file.info(stdout_file)$size > 0) {
-          paste0(
-            "\nThe following log file may contain more information:\n",
-            stdout_file
-          )
-        }
+        )
+      } else {
+        msg <- c(msg, "No error messages were logged.")
+      }
+      if (file.info(stdout_file)$size > 0) {
+        msg <- c(
+          msg,
+          "\nThe following log file may contain more information:\n",
+          stdout_file
+        )
+      }
+
+      rlang::abort(
+        paste0(msg, collapse = ""),
+        class = chromote_error_class("stop_port_search", legacy = TRUE)
       )
     }
 
@@ -497,7 +844,9 @@ launch_chrome_impl <- function(path, args, port) {
         # Find port number from output
         output <- readLines(p$get_error_file())
         output <- output[grepl("^DevTools listening on ws://", output)]
-        if (length(output) != 1) stop() # Just break out of the tryCatch
+        if (length(output) != 1) {
+          stop()
+        } # Just break out of the tryCatch
 
         output_port <- sub(
           "^DevTools listening on ws://[0-9\\.]+:(\\d+)/.*",
@@ -505,27 +854,47 @@ launch_chrome_impl <- function(path, args, port) {
           output
         )
         output_port <- as.integer(output_port)
-        if (is.na(output_port) || output_port != port) stop()
+        if (is.na(output_port) || output_port != port) {
+          stop()
+        }
 
-        con <- url(paste0("http://127.0.0.1:", port, "/json/protocol"), "rb")
-        if (!isOpen(con)) break # Failed to connect
+        if (
+          !chrome_protocol_endpoint_ready(
+            port,
+            as.numeric(end - Sys.time(), units = "secs")
+          )
+        ) {
+          break
+        } # Failed to connect
 
         connected <- TRUE
-        close(con)
       },
-      warning = function(e) {
-      },
-      error = function(e) {
-      }
+      warning = function(e) {},
+      error = function(e) {}
     )
 
     Sys.sleep(0.1)
   }
 
   if (!connected) {
+    # The process is alive but never served a usable endpoint. The attempt
+    # guard cleans it up and a fresh candidate port is tried. The browser's
+    # logs stay attached to the error so that an exhausted port search can
+    # still show them.
+    error_logs_path <- p$get_error_file()
+    stdout_file <- p$get_output_file()
     rlang::abort(
-      paste("Chrome debugging port not open after", timeout, "seconds."),
-      class = "error_stop_port_search"
+      c(
+        paste("Chrome debugging port not open after", timeout, "seconds."),
+        sprintf("Browser log file: %s", error_logs_path),
+        if (file.info(stdout_file)$size > 0) {
+          sprintf(
+            "The following log file may contain more information: %s",
+            stdout_file
+          )
+        }
+      ),
+      class = chromote_error_class("launch_timeout")
     )
   }
 
